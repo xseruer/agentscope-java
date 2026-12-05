@@ -20,6 +20,7 @@ import io.agentscope.harness.agent.sandbox.AbstractBaseSandbox;
 import io.agentscope.harness.agent.sandbox.ExecResult;
 import io.agentscope.harness.agent.sandbox.SandboxErrorCode;
 import io.agentscope.harness.agent.sandbox.SandboxException;
+import io.agentscope.harness.agent.sandbox.SandboxFileTransfer;
 import io.agentscope.harness.agent.sandbox.WorkspaceMountSupport;
 import io.agentscope.harness.agent.sandbox.layout.BindMountEntry;
 import io.agentscope.harness.agent.sandbox.layout.WorkspaceEntry;
@@ -29,6 +30,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -57,12 +61,18 @@ import org.slf4j.LoggerFactory;
  *
  * <h2>Workspace Operations</h2>
  * <ul>
- *   <li>Exec: {@code docker exec -w <root> <containerId> sh -c <command>}</li>
+ *   <li>Exec: {@code docker exec -i -w <root> <containerId> sh -c <fixed wrapper>}, with the
+ *       command streamed via stdin and verified by byte count</li>
  *   <li>PersistWorkspace: {@code docker exec <containerId> tar -cf - -C <root> .}</li>
- *   <li>HydrateWorkspace: {@code docker exec -i <containerId> tar -xf - -C <root>}</li>
+ *   <li>HydrateWorkspace: {@code docker exec -i <containerId> tar -xpf - -C <root>}</li>
+ *   <li>UploadFile / DownloadFile ({@link SandboxFileTransfer}): a host temp file round-tripped
+ *       through {@code docker cp}, so file bytes never pass through exec argv or the stdout
+ *       capture cap. Scoped to the workspace subtree by lexical validation; uploads land with
+ *       mode 0644, matching the archive-hydrate fallback. Symlinks inside the sandbox are not
+ *       resolved — the isolation boundary is the container, not the subtree.</li>
  * </ul>
  */
-public class DockerSandbox extends AbstractBaseSandbox {
+public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTransfer {
 
     private static final Logger log = LoggerFactory.getLogger(DockerSandbox.class);
 
@@ -70,6 +80,10 @@ public class DockerSandbox extends AbstractBaseSandbox {
     private static final int CONTAINER_START_TIMEOUT_SECONDS = 60;
     private static final int CONTAINER_STOP_TIMEOUT_SECONDS = 30;
     private static final int TAR_TIMEOUT_SECONDS = 120;
+    private static final String EXEC_WRAPPER =
+            "tmp=/tmp/agentscope-exec.$$; trap 'rm -f $tmp' EXIT; cat > $tmp; "
+                    + "bytes=$(wc -c < $tmp); if [ \"$bytes\" -ne \"$1\" ]; then exit 125; fi; "
+                    + "sh $tmp";
 
     private final DockerSandboxState dockerState;
 
@@ -138,22 +152,14 @@ public class DockerSandbox extends AbstractBaseSandbox {
         String containerId = dockerState.getContainerId();
         String workspaceRoot = dockerState.getWorkspaceRoot();
 
-        List<String> cmd = new ArrayList<>();
-        cmd.add("docker");
-        cmd.add("exec");
-        cmd.add("-w");
-        cmd.add(workspaceRoot);
-        cmd.add(containerId);
-        cmd.add("sh");
-        cmd.add("-c");
-        cmd.add(command);
-
-        ProcessBuilder pb = new ProcessBuilder(cmd);
+        byte[] script = command.getBytes(StandardCharsets.UTF_8);
+        ProcessBuilder pb =
+                new ProcessBuilder(buildExecCommand(containerId, workspaceRoot, script.length));
         Process process = pb.start();
 
         ExecutorService drainer =
                 Executors.newFixedThreadPool(
-                        2,
+                        3,
                         r -> {
                             Thread t =
                                     new Thread(
@@ -167,6 +173,18 @@ public class DockerSandbox extends AbstractBaseSandbox {
                 drainer.submit(() -> readStream(process.getInputStream(), OUTPUT_TRUNCATE_BYTES));
         Future<String> stderrFuture =
                 drainer.submit(() -> readStream(process.getErrorStream(), OUTPUT_TRUNCATE_BYTES));
+        drainer.submit(
+                () -> {
+                    try (OutputStream stdin = process.getOutputStream()) {
+                        writeShellProgram(stdin, script);
+                    } catch (IOException e) {
+                        log.warn(
+                                "[sandbox-docker] Error writing command to container stdin: {}",
+                                e.getMessage(),
+                                e);
+                    }
+                    return null;
+                });
         drainer.shutdown();
 
         boolean exited = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
@@ -188,6 +206,26 @@ public class DockerSandbox extends AbstractBaseSandbox {
             throw new SandboxException.ExecException(exitCode, stdout, stderr);
         }
         return result;
+    }
+
+    static List<String> buildExecCommand(
+            String containerId, String workspaceRoot, int scriptBytes) {
+        return List.of(
+                "docker",
+                "exec",
+                "-i",
+                "-w",
+                workspaceRoot,
+                containerId,
+                "sh",
+                "-c",
+                EXEC_WRAPPER,
+                "sh",
+                Integer.toString(scriptBytes));
+    }
+
+    static void writeShellProgram(OutputStream stdin, byte[] script) throws IOException {
+        stdin.write(script);
     }
 
     @Override
@@ -258,17 +296,7 @@ public class DockerSandbox extends AbstractBaseSandbox {
         runDockerCliBlocking(30, "docker", "exec", containerId, "mkdir", "-p", workspaceRoot);
 
         // Pipe the tar archive into the container via docker exec stdin
-        ProcessBuilder pb =
-                new ProcessBuilder(
-                        "docker",
-                        "exec",
-                        "-i",
-                        containerId,
-                        "tar",
-                        "-xf",
-                        "-",
-                        "-C",
-                        workspaceRoot);
+        ProcessBuilder pb = new ProcessBuilder(buildHydrateCommand());
 
         Process process = pb.start();
 
@@ -323,6 +351,20 @@ public class DockerSandbox extends AbstractBaseSandbox {
         }
     }
 
+    List<String> buildHydrateCommand() {
+        // -p preserves archive modes: ordinary-user tar extraction otherwise applies umask.
+        return List.of(
+                "docker",
+                "exec",
+                "-i",
+                dockerState.getContainerId(),
+                "tar",
+                "-xpf",
+                "-",
+                "-C",
+                dockerState.getWorkspaceRoot());
+    }
+
     @Override
     protected void doSetupWorkspace() throws Exception {
         String containerId = dockerState.getContainerId();
@@ -350,6 +392,124 @@ public class DockerSandbox extends AbstractBaseSandbox {
     @Override
     protected String getWorkspaceRoot() {
         return dockerState.getWorkspaceRoot();
+    }
+
+    @Override
+    public boolean supportsFileTransfer(String path) {
+        try {
+            requireTransferPath(path);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    @Override
+    public void uploadFile(String path, byte[] content) throws Exception {
+        if (content == null) {
+            throw new IllegalArgumentException("File content must not be null");
+        }
+        String containerPath = requireTransferPath(path);
+        Path temp = Files.createTempFile("agentscope-docker-upload-", ".bin");
+        applyUploadFileMode(temp);
+        try {
+            Files.write(temp, content);
+            int slash = containerPath.lastIndexOf('/');
+            String parent = slash > 0 ? containerPath.substring(0, slash) : "/";
+            runDockerCliBlocking(
+                    30, "docker", "exec", dockerState.getContainerId(), "mkdir", "-p", parent);
+            runDockerCliBlocking(
+                    TAR_TIMEOUT_SECONDS,
+                    "docker",
+                    "cp",
+                    temp.toString(),
+                    dockerState.getContainerId() + ":" + containerPath);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    @Override
+    public byte[] downloadFile(String path) throws Exception {
+        String containerPath = requireTransferPath(path);
+        Path temp = Files.createTempFile("agentscope-docker-download-", ".bin");
+        try {
+            runDockerCliBlocking(
+                    TAR_TIMEOUT_SECONDS,
+                    "docker",
+                    "cp",
+                    dockerState.getContainerId() + ":" + containerPath,
+                    temp.toString());
+            return Files.readAllBytes(temp);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    private String requireTransferPath(String path) {
+        if (dockerState.getContainerId() == null || dockerState.getContainerId().isBlank()) {
+            throw new IllegalArgumentException("Docker container is unavailable");
+        }
+        String resolved = resolveContainerPath(path);
+        String root = normalizeAbsolutePath(dockerState.getWorkspaceRoot());
+        if (root == null
+                || resolved.equals(root)
+                || !resolved.startsWith("/".equals(root) ? "/" : root + "/")) {
+            throw new IllegalArgumentException("Path is outside the sandbox workspace: " + path);
+        }
+        return resolved;
+    }
+
+    private String resolveContainerPath(String path) {
+        if (path == null || path.isBlank()) {
+            throw new IllegalArgumentException("Path must identify a file");
+        }
+        String normalized = path.replace('\\', '/');
+        while (normalized.startsWith("./")) {
+            normalized = normalized.substring(2);
+        }
+        String[] parts = normalized.split("/", -1);
+        for (int i = 0; i < parts.length; i++) {
+            String part = parts[i];
+            if (((i > 0 || !normalized.startsWith("/")) && part.isEmpty())
+                    || ".".equals(part)
+                    || "..".equals(part)) {
+                throw new IllegalArgumentException("Path contains traversal segments: " + path);
+            }
+        }
+        if (path.startsWith("/") || normalized.startsWith("/")) {
+            return normalizeAbsolutePath(normalized);
+        }
+        String root = normalizeAbsolutePath(dockerState.getWorkspaceRoot());
+        if (root == null) {
+            throw new IllegalArgumentException("Sandbox workspace root is unavailable");
+        }
+        return "/".equals(root) ? "/" + normalized : root + "/" + normalized;
+    }
+
+    private static String normalizeAbsolutePath(String path) {
+        if (path == null || path.isBlank() || !path.startsWith("/")) {
+            return null;
+        }
+        String normalized = path.replace('\\', '/');
+        while (normalized.endsWith("/") && normalized.length() > 1) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        return normalized;
+    }
+
+    /**
+     * Gives the upload temp file mode 0644 so {@code docker cp}, which preserves the source
+     * mode, matches the archive fallback's tar default instead of {@code createTempFile}'s
+     * 0600 — uploads must stay readable when the container runs as a non-root user. Skipped on
+     * filesystems without POSIX permissions (e.g. Windows), which carry no mode to preserve.
+     */
+    private static void applyUploadFileMode(Path temp) throws IOException {
+        try {
+            Files.setPosixFilePermissions(temp, PosixFilePermissions.fromString("rw-r--r--"));
+        } catch (UnsupportedOperationException e) {
+            // No POSIX permissions on this filesystem — nothing to align.
+        }
     }
 
     // -----------------------------------------------------------------
@@ -522,10 +682,14 @@ public class DockerSandbox extends AbstractBaseSandbox {
         }
 
         cmd.add(dockerState.getImage());
-        // Keep the container alive with an idle shell loop
+        // Keep the container alive with an idle shell loop. Install a SIGTERM trap and
+        // background the sleep with `wait`, so PID 1 (sh) exits promptly on `docker stop`
+        // instead of blocking in a foreground `sleep` until the stop timeout forces a
+        // SIGKILL. Relies only on `sh` + integer `sleep`, so it stays portable across
+        // minimal images (e.g. BusyBox/Alpine) where `sleep infinity` is unsupported.
         cmd.add("sh");
         cmd.add("-c");
-        cmd.add("while :; do sleep 3600; done");
+        cmd.add("trap 'exit 0' TERM; while :; do sleep 3600 & wait $!; done");
 
         return cmd;
     }
@@ -577,7 +741,9 @@ public class DockerSandbox extends AbstractBaseSandbox {
      * @param command        command and arguments
      * @throws SandboxException.SandboxRuntimeException if the command fails or times out
      */
-    private void runDockerCliBlocking(int timeoutSeconds, String... command) throws Exception {
+    // Visible for testing so unit tests can intercept the docker CLI round trip
+    // (upload/download temp-file plumbing) without a live Docker daemon.
+    void runDockerCliBlocking(int timeoutSeconds, String... command) throws Exception {
         ProcessBuilder pb = new ProcessBuilder(command);
         Process process = pb.start();
 
